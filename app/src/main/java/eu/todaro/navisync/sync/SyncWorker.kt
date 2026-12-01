@@ -90,8 +90,10 @@ class SyncWorker(
         private const val NOTIF_ID = 42
         const val WORK_NAME = "navisync_sync"
 
+        fun request() = OneTimeWorkRequestBuilder<SyncWorker>().build()
+
         fun enqueue(context: Context) {
-            val req = OneTimeWorkRequestBuilder<SyncWorker>().build()
+            val req = request()
             WorkManager.getInstance(context).enqueueUniqueWork(
                 WORK_NAME,
                 androidx.work.ExistingWorkPolicy.KEEP,

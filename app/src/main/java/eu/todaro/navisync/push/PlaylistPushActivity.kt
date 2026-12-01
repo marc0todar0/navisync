@@ -37,13 +37,20 @@ class PlaylistPushActivity : Activity() {
         if (playlists.isEmpty()) return RESULT_CANCELED
 
         PushPayload.save(this, playlists)
-        PushWorker.enqueue(this)
+        if (intent.getBooleanExtra(EXTRA_THEN_DOWNLOAD, false)) {
+            PushWorker.enqueueThenDownload(this)
+        } else {
+            PushWorker.enqueue(this)
+        }
         return RESULT_OK
     }
 
     companion object {
         /** Risultato: NaviSync non ha ancora server e credenziali salvati. */
         const val RESULT_NOT_CONFIGURED = RESULT_FIRST_USER + 1
+
+        /** Extra booleano: dopo il caricamento delle playlist scarica anche la musica. */
+        const val EXTRA_THEN_DOWNLOAD = "eu.todaro.navisync.extra.THEN_DOWNLOAD"
 
         private const val MAX_BYTES = 16 * 1024 * 1024
     }
