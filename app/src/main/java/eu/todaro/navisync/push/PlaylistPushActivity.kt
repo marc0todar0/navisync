@@ -3,6 +3,7 @@ package eu.todaro.navisync.push
 import android.app.Activity
 import android.os.Bundle
 import eu.todaro.navisync.data.store.SettingsStore
+import eu.todaro.navisync.sync.SyncWorker
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 
@@ -38,7 +39,7 @@ class PlaylistPushActivity : Activity() {
 
         PushPayload.save(this, playlists)
         if (intent.getBooleanExtra(EXTRA_THEN_DOWNLOAD, false)) {
-            PushWorker.enqueueThenDownload(this)
+            SyncWorker.enqueuePushThenDownload(this)
         } else {
             PushWorker.enqueue(this)
         }

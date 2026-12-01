@@ -22,8 +22,8 @@ import eu.todaro.navisync.data.subsonic.humanMessage
 import eu.todaro.navisync.domain.PushProgress
 import eu.todaro.navisync.domain.PushReport
 import eu.todaro.navisync.sync.PushBus
+import eu.todaro.navisync.sync.M3uPlaylist
 import eu.todaro.navisync.sync.PushEngine
-import eu.todaro.navisync.sync.SyncWorker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.first
@@ -59,68 +59,22 @@ class PushWorker(
                 throw IllegalStateException("Server non configurato: apri NaviSync e salva URL e credenziali.")
             }
             val client = SubsonicClient(config.baseUrl, config.username, store.readPassword())
-            val chained = inputData.getBoolean(KEY_CHAINED, false)
-            if (chained && !isReachable(client)) {
-                // Server giù o rete assente: inutile caricare e poi scaricare. Fallire qui annulla
-                // anche il download in coda dietro.
-                val message = "Server non raggiungibile entro ${PING_TIMEOUT_MS / 1000} s, sync annullato"
-                PushBus.update(PushProgress(phase = PushProgress.Phase.FAILED, error = message))
-                notifyResult("Sync annullato", message)
-                return Result.failure()
-            }
-            val favorites = if (config.syncFavorites) config.favoritesPlaylistName else null
-            val engine = PushEngine(client, favorites)
-            val onProgress: suspend (PushProgress) -> Unit = { p ->
-                PushBus.update(p)
+            val report = push(client, config.syncFavorites, config.favoritesPlaylistName, playlists) { p ->
                 runCatching { setForeground(foregroundInfo(p)) }
             }
-            val report = engine.sync(playlists, onProgress)
-            PushBus.setPlans(report.plans)
-            notifyResult(summary(report), report.log.dropLast(1).joinToString("\n"))
+            notifyResult(applicationContext, summary(report), report.log.dropLast(1).joinToString("\n"))
             Result.success()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             val message = humanMessage(e)
             PushBus.update(PushProgress(phase = PushProgress.Phase.FAILED, error = message))
-            notifyResult("Sync playlist fallito", message)
-            // In una catena col download un fallimento lo annullerebbe: l'errore è già notificato.
-            if (inputData.getBoolean(KEY_CHAINED, false)) Result.success() else Result.failure()
+            notifyResult(applicationContext, "Sync playlist fallito", message)
+            Result.failure()
         } finally {
             // Un worker rimpiazzato da uno più recente non deve spegnere lo stato di quello nuovo.
             if (owner == id) PushBus.setRunning(false)
         }
-    }
-
-    /** Ping rapido: il timeout di connessione del client (30 s) è troppo lungo per un controllo. */
-    private suspend fun isReachable(client: SubsonicClient): Boolean =
-        withTimeoutOrNull(PING_TIMEOUT_MS) {
-            runCatching { client.ping() }.onFailure { if (it is CancellationException) throw it }.isSuccess
-        } ?: false
-
-    private fun summary(r: PushReport): String = buildList {
-        if (r.created > 0) add("${r.created} create")
-        if (r.replaced > 0) add("${r.replaced} aggiornate")
-        if (r.skipped > 0) add("${r.skipped} saltate")
-        val failed = r.plans.size - r.created - r.replaced - r.skipped
-        if (failed > 0) add("$failed in errore")
-    }.joinToString(", ").ifEmpty { "niente da fare" }.let { "Playlist: $it" }
-
-    private fun notifyResult(title: String, detail: String) {
-        val open = PendingIntent.getActivity(
-            applicationContext, 0,
-            Intent(applicationContext, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-        val notif = NotificationCompat.Builder(applicationContext, NaviSyncApp.CHANNEL_ID)
-            .setContentTitle(title)
-            .setContentText(detail.lineSequence().firstOrNull().orEmpty())
-            .setStyle(NotificationCompat.BigTextStyle().bigText(detail))
-            .setSmallIcon(android.R.drawable.stat_sys_upload_done)
-            .setContentIntent(open)
-            .setAutoCancel(true)
-            .build()
-        runCatching { notifManager.notify(RESULT_NOTIF_ID, notif) }
     }
 
     override suspend fun getForegroundInfo(): ForegroundInfo =
@@ -148,8 +102,7 @@ class PushWorker(
         private const val PROGRESS_NOTIF_ID = 43
         private const val RESULT_NOTIF_ID = 44
         private const val WORK_NAME = "navisync_push"
-        private const val KEY_CHAINED = "chained"
-        private const val PING_TIMEOUT_MS = 10_000L
+        const val PING_TIMEOUT_MS = 10_000L
 
         /** Id del worker che possiede lo stato "in corso" di [PushBus]. */
         @Volatile
@@ -166,18 +119,56 @@ class PushWorker(
             WorkManager.getInstance(context).enqueueUniqueWork(WORK_NAME, ExistingWorkPolicy.REPLACE, req)
         }
 
-        /**
-         * Carica le playlist e solo dopo scarica la musica dal server. Le due fasi vanno nella
-         * coda del [SyncWorker], così non girano mai insieme (né a un sync già in corso).
-         */
-        fun enqueueThenDownload(context: Context) {
-            val push = OneTimeWorkRequestBuilder<PushWorker>()
-                .setInputData(androidx.work.workDataOf(KEY_CHAINED to true))
+        /** Ping rapido: il timeout di connessione del client (30 s) è troppo lungo per un controllo. */
+        suspend fun isReachable(client: SubsonicClient): Boolean =
+            withTimeoutOrNull(PING_TIMEOUT_MS) {
+                runCatching { client.ping() }.onFailure { if (it is CancellationException) throw it }.isSuccess
+            } ?: false
+
+        fun summary(r: PushReport): String = buildList {
+            if (r.created > 0) add("${r.created} create")
+            if (r.replaced > 0) add("${r.replaced} aggiornate")
+            if (r.skipped > 0) add("${r.skipped} saltate")
+            val failed = r.plans.size - r.created - r.replaced - r.skipped
+            if (failed > 0) add("$failed in errore")
+        }.joinToString(", ").ifEmpty { "niente da fare" }.let { "Playlist: $it" }
+
+        fun notifyResult(context: Context, title: String, detail: String) {
+            val open = PendingIntent.getActivity(
+                context, 0,
+                Intent(context, MainActivity::class.java),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            val notif = NotificationCompat.Builder(context, NaviSyncApp.CHANNEL_ID)
+                .setContentTitle(title)
+                .setContentText(detail.lineSequence().firstOrNull().orEmpty())
+                .setStyle(NotificationCompat.BigTextStyle().bigText(detail))
+                .setSmallIcon(android.R.drawable.stat_sys_upload_done)
+                .setContentIntent(open)
+                .setAutoCancel(true)
                 .build()
-            WorkManager.getInstance(context)
-                .beginUniqueWork(SyncWorker.WORK_NAME, ExistingWorkPolicy.APPEND_OR_REPLACE, push)
-                .then(SyncWorker.request())
-                .enqueue()
+            runCatching { (context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(RESULT_NOTIF_ID, notif) }
         }
+
+        /**
+         * Carica [playlists] sul server aggiornando [PushBus]. Condiviso col [SyncWorker], che lo
+         * esegue prima del download nello stesso worker (e quindi con lo stesso foreground service).
+         */
+        suspend fun push(
+            client: SubsonicClient,
+            syncFavorites: Boolean,
+            favoritesName: String,
+            playlists: List<M3uPlaylist>,
+            onProgress: suspend (PushProgress) -> Unit,
+        ): PushReport {
+            val engine = PushEngine(client, if (syncFavorites) favoritesName else null)
+            val report = engine.sync(playlists) { p ->
+                PushBus.update(p)
+                onProgress(p)
+            }
+            PushBus.setPlans(report.plans)
+            return report
+        }
+
     }
 }

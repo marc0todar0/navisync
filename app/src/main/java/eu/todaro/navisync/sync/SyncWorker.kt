@@ -16,6 +16,11 @@ import eu.todaro.navisync.data.store.SettingsStore
 import eu.todaro.navisync.data.subsonic.SubsonicClient
 import eu.todaro.navisync.data.subsonic.humanMessage
 import eu.todaro.navisync.push.PlayerBridge
+import eu.todaro.navisync.push.PushPayload
+import eu.todaro.navisync.push.PushWorker
+import eu.todaro.navisync.domain.PushProgress
+import kotlinx.coroutines.CancellationException
+import eu.todaro.navisync.domain.ServerConfig
 import eu.todaro.navisync.domain.SyncProgress
 import kotlinx.coroutines.flow.first
 import java.io.File
@@ -41,6 +46,9 @@ class SyncWorker(
 
         return try {
             val client = SubsonicClient(config.baseUrl, config.username, password)
+            if (inputData.getBoolean(KEY_PUSH_FIRST, false) && !pushFirst(client, config)) {
+                return Result.failure()
+            }
             val engine = SyncEngine(client, File(config.rootFolder), config)
             engine.run { progress ->
                 SyncBus.update(progress)
@@ -59,6 +67,61 @@ class SyncWorker(
             Result.failure()
         } finally {
             SyncBus.setRunning(false)
+        }
+    }
+
+    /**
+     * Prima del download carica le playlist mandate da un player, in questo stesso worker: un
+     * secondo worker in catena partirebbe in background senza poter avviare il foreground service,
+     * e con il Risparmio dati attivo resterebbe senza rete. Restituisce false se il server non
+     * risponde: in quel caso non ha senso neanche scaricare.
+     */
+    private suspend fun pushFirst(client: SubsonicClient, config: ServerConfig): Boolean {
+        if (!PushWorker.isReachable(client)) {
+            val message =
+                "Server non raggiungibile entro ${PushWorker.PING_TIMEOUT_MS / 1000} s, sync annullato"
+            SyncBus.update(SyncProgress(phase = SyncProgress.Phase.FAILED, error = message))
+            PushWorker.notifyResult(applicationContext, "Sync annullato", message)
+            return false
+        }
+        val playlists = PushPayload.load(applicationContext)
+        if (playlists.isEmpty()) return true
+        PushBus.setPlans(emptyList())
+        PushBus.setRunning(true)
+        try {
+            val report = PushWorker.push(
+                client, config.syncFavorites, config.favoritesPlaylistName, playlists,
+            ) { p ->
+                runCatching { setForeground(pushForegroundInfo(p.done, p.total)) }
+            }
+            PushWorker.notifyResult(
+                applicationContext, PushWorker.summary(report), report.log.dropLast(1).joinToString("\n"),
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Un push fallito non blocca il download: l'errore arriva con la notifica.
+            val message = humanMessage(e)
+            PushBus.update(PushProgress(phase = PushProgress.Phase.FAILED, error = message))
+            PushWorker.notifyResult(applicationContext, "Sync playlist fallito", message)
+        } finally {
+            PushBus.setRunning(false)
+        }
+        return true
+    }
+
+    private fun pushForegroundInfo(done: Int, total: Int): ForegroundInfo {
+        val notif: Notification = NotificationCompat.Builder(applicationContext, NaviSyncApp.CHANNEL_ID)
+            .setContentTitle("NaviSync")
+            .setContentText(if (total > 0) "Carico le playlist $done/$total" else "Sync playlist…")
+            .setSmallIcon(android.R.drawable.stat_sys_upload)
+            .setOngoing(true)
+            .setProgress(total, done, total == 0)
+            .build()
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ForegroundInfo(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            ForegroundInfo(NOTIF_ID, notif)
         }
     }
 
@@ -89,6 +152,24 @@ class SyncWorker(
     companion object {
         private const val NOTIF_ID = 42
         const val WORK_NAME = "navisync_sync"
+
+        private const val KEY_PUSH_FIRST = "push_first"
+
+        /**
+         * Carica le playlist salvate in [PushPayload] e poi scarica la musica, in un unico worker
+         * nella coda del sync: non gira mai insieme a un altro sync.
+         */
+        fun enqueuePushThenDownload(context: Context) {
+            val req = OneTimeWorkRequestBuilder<SyncWorker>()
+                .setExpedited(androidx.work.OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                .setInputData(androidx.work.workDataOf(KEY_PUSH_FIRST to true))
+                .build()
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                WORK_NAME,
+                androidx.work.ExistingWorkPolicy.APPEND_OR_REPLACE,
+                req,
+            )
+        }
 
         fun request() = OneTimeWorkRequestBuilder<SyncWorker>().build()
 
